@@ -12,8 +12,8 @@ import {
 import { boardIssue, buildRadar, dataScript, parseSnapshot } from './lib/model.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 
-// The runner stays deliberately small: turn one sealed snapshot into the board and its self-contained
-// presentation files, with every byte chosen from local inputs.
+// This entrypoint converts one sealed snapshot into the ranked board and its local dashboard bundle.
+// Keeping the assembly here explicit makes the emitted files easy to audit and reproduce.
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const SCREENSHOT_NAME = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
 const DOSSIER_TEXT_LIMIT = 65_536;
@@ -34,6 +34,7 @@ function snapshotLocation(argument: string): string {
   return argument.endsWith('.json') ? argument : join(argument, 'snapshot.json');
 }
 
+// Copy only direct regular files so the output layout matches the dossier's flat asset contract.
 function copyFlatFiles(sourceDir: string, targetDir: string): CopyResult {
   if (!existsSync(sourceDir)) return [];
   mkdirSync(targetDir, { recursive: true });
@@ -89,7 +90,7 @@ const dossier = buildDossier(destination, {
 writeFileSync(join(destination, 'dossier.json'), dossier);
 
 process.stdout.write(
-  `Radar built: ${result.board.length} board rows from ${snapshot.protocols.length} protocols; ` +
-    `${screenshotFiles.length} screenshots and ${dashboardFiles.length} dashboard files copied.\n`,
+  `Snapshot scored: ${result.board.length} ranked rows from ${snapshot.protocols.length} protocols; ` +
+    `copied ${screenshotFiles.length} screenshots and ${dashboardFiles.length} dashboard files.\n`,
 );
-process.stdout.write(`Artifacts written under ${destination}.\n`);
+process.stdout.write(`Wrote the complete artifact set to ${destination}.\n`);
