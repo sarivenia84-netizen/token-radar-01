@@ -1,81 +1,95 @@
 import { fileURLToPath } from 'node:url';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   copyFileSync,
   existsSync,
   mkdirSync,
-  readFileSync,
   readdirSync,
+  readFileSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
 import { boardIssue, buildRadar, dataScript, parseSnapshot } from './lib/model.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 
-const here = fileURLToPath(new URL('.', import.meta.url));
+// The runner stays deliberately small: turn one sealed snapshot into the board and its self-contained
+// presentation files, with every byte chosen from local inputs.
+const ROOT = dirname(fileURLToPath(import.meta.url));
+const SCREENSHOT_NAME = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
+const DOSSIER_TEXT_LIMIT = 65_536;
+const DOSSIER_SCREENSHOTS = { max: 4, max_bytes: 524_288 };
+const DOSSIER_DASHBOARD = { max_files: 400, max_bytes: 4_194_304 };
 
-const TEXT_MAX_BYTES = 65_536;
-const SCREENSHOT_CAPS = { max: 4, max_bytes: 524_288 };
-const IMAGE_NAME = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
+type CopyResult = string[];
 
-function getArg(name: string, fallback: string): string {
-  const index = process.argv.indexOf(`--${name}`);
-  if (index >= 0 && index + 1 < process.argv.length) return process.argv[index + 1]!;
-  const equalsArg = process.argv.find((arg) => arg.startsWith(`--${name}=`));
-  return equalsArg === undefined ? fallback : equalsArg.slice(name.length + 3);
+function option(name: string, fallback: string): string {
+  const flag = `--${name}`;
+  const position = process.argv.indexOf(flag);
+  if (position !== -1 && position + 1 < process.argv.length) return process.argv[position + 1]!;
+  const attached = process.argv.find((value) => value.startsWith(`${flag}=`));
+  return attached === undefined ? fallback : attached.slice(flag.length + 1);
 }
 
-const inputPath = getArg('input', '/input');
-const inputFile = inputPath.endsWith('.json') ? inputPath : join(inputPath, 'snapshot.json');
-if (!existsSync(inputFile)) {
-  process.stderr.write(`No snapshot found at ${inputFile}. Use --input <snapshot.json|directory> or mount the sealed /input\n`);
-  process.exit(2);
+function snapshotLocation(argument: string): string {
+  return argument.endsWith('.json') ? argument : join(argument, 'snapshot.json');
 }
 
-const outputDir = getArg('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
-
-const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
-const { board, radar } = buildRadar(snapshot);
-const issue = boardIssue(board, snapshot);
-if (issue !== null) {
-  process.stderr.write(`Model produced an invalid board: ${issue}\n`);
-  process.exit(1);
-}
-
-mkdirSync(outputDir, { recursive: true });
-writeFileSync(join(outputDir, 'board.json'), `${JSON.stringify({ rows: board })}\n`);
-writeFileSync(join(outputDir, 'data.js'), dataScript(radar));
-
-function copyDirectoryFiles(source: string, destination: string): string[] {
-  if (!existsSync(source)) return [];
-  mkdirSync(destination, { recursive: true });
-  const copiedFiles: string[] = [];
-  for (const file of readdirSync(source)) {
-    if (file.startsWith('.')) continue;
-    const filePath = join(source, file);
-    if (!statSync(filePath).isFile()) continue;
-    copyFileSync(filePath, join(destination, file));
-    copiedFiles.push(file);
+function copyFlatFiles(sourceDir: string, targetDir: string): CopyResult {
+  if (!existsSync(sourceDir)) return [];
+  mkdirSync(targetDir, { recursive: true });
+  const names: string[] = [];
+  for (const name of readdirSync(sourceDir)) {
+    if (name.startsWith('.')) continue;
+    const source = join(sourceDir, name);
+    if (!statSync(source).isFile()) continue;
+    copyFileSync(source, join(targetDir, name));
+    names.push(name);
   }
-  return copiedFiles;
+  return names.sort();
 }
 
-copyDirectoryFiles(join(here, 'dashboard'), join(outputDir, 'dashboard'));
-const screenshots = copyDirectoryFiles(join(here, 'screenshots'), join(outputDir, 'screenshots'));
-if (screenshots.length < 3) {
-  process.stderr.write(`Insufficient screenshots: ${screenshots.length} provided. Submit 3: board, detail, and filtered views.\n`);
-  process.exit(1);
+function fail(message: string, code: 1 | 2): never {
+  process.stderr.write(`${message}\n`);
+  process.exit(code);
 }
-for (const screenshot of screenshots) {
-  if (!IMAGE_NAME.test(screenshot)) {
-    process.stderr.write(`Invalid screenshot name: ${screenshot}. Use letters, digits, and . _ - (1-128 chars).\n`);
-    process.exit(1);
+
+const input = snapshotLocation(option('input', '/input'));
+if (!existsSync(input)) {
+  fail(`Snapshot file not found: ${input}. Supply --input with a JSON file or directory.`, 2);
+}
+
+const destination = option('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
+const snapshot = parseSnapshot(readFileSync(input, 'utf8'));
+const result = buildRadar(snapshot);
+const boardProblem = boardIssue(result.board, snapshot);
+if (boardProblem !== null) {
+  fail(`Board validation failed: ${boardProblem}`, 1);
+}
+
+mkdirSync(destination, { recursive: true });
+writeFileSync(join(destination, 'board.json'), `${JSON.stringify({ rows: result.board })}\n`);
+writeFileSync(join(destination, 'data.js'), dataScript(result.radar));
+
+const dashboardFiles = copyFlatFiles(join(ROOT, 'dashboard'), join(destination, 'dashboard'));
+const screenshotFiles = copyFlatFiles(join(ROOT, 'screenshots'), join(destination, 'screenshots'));
+if (screenshotFiles.length < 3) {
+  fail(`Need at least 3 screenshots; found ${screenshotFiles.length}.`, 1);
+}
+for (const name of screenshotFiles) {
+  if (!SCREENSHOT_NAME.test(name)) {
+    fail(`Screenshot name is invalid: ${name}.`, 1);
   }
 }
 
-writeFileSync(join(outputDir, 'dossier.json'), buildDossier(outputDir, { text_max_bytes: TEXT_MAX_BYTES, screenshots: SCREENSHOT_CAPS, dashboard: { max_files: 400, max_bytes: 4_194_304 } }));
+const dossier = buildDossier(destination, {
+  text_max_bytes: DOSSIER_TEXT_LIMIT,
+  screenshots: DOSSIER_SCREENSHOTS,
+  dashboard: DOSSIER_DASHBOARD,
+});
+writeFileSync(join(destination, 'dossier.json'), dossier);
 
 process.stdout.write(
-  `Processed ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on watchlist, scored ${board.length} rows (${radar.early_size} early, ${radar.live_size} live)\n` +
-  `Output: ${join(outputDir, 'board.json')}, ${join(outputDir, 'data.js')}, ${join(outputDir, 'dashboard')} (3 files), ${join(outputDir, 'screenshots')} (${screenshots.length} images), ${join(outputDir, 'dossier.json')}\n`
+  `Radar built: ${result.board.length} board rows from ${snapshot.protocols.length} protocols; ` +
+    `${screenshotFiles.length} screenshots and ${dashboardFiles.length} dashboard files copied.\n`,
 );
+process.stdout.write(`Artifacts written under ${destination}.\n`);
